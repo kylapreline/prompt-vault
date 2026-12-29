@@ -83,6 +83,8 @@ test("public routes recheck visibility, data source and cached images", async t 
     if (path.includes("/data_sources/") && !path.endsWith("/query"))
       return Response.json({ properties: {
         "แท็ก": { type: "multi_select", multi_select: { options: page.properties["แท็ก"].multi_select } },
+        Year: { type: "select", select: { options: [{ name: "2027" }] } },
+        Theme: { type: "select", select: { options: [{ name: "New Theme" }] } },
         Tags: { type: "multi_select", multi_select: { options: [{ name: "Visible Artist" }] } },
       } });
     if (path.includes("/pages/")) return Response.json(page);
@@ -139,6 +141,18 @@ test("public routes recheck visibility, data source and cached images", async t 
   assert.equal((await search("tag=Visible+Artist")).prompts.length, 1);
   for (const params of ["category=Visible+Artist","tag=Visible","q=Visi","year=2025"])
     assert.deepEqual((await search(params)).prompts,[]);
+  // Deliberately different from the legacy values to prove the new columns win.
+  page.properties.Year = { type: "select", select: { name: "2027" } };
+  page.properties.Theme = { type: "select", select: { name: "New Theme" } };
+  assert.deepEqual(await getPromptThemes(), ["New Theme"]);
+  for (const params of ["theme=New+Theme", "year=2027&category=New+Theme&tag=Visible+Artist"]) {
+    const result = await search(params);
+    assert.deepEqual(result.prompts.map(p => [p.year, p.category, p.tags]),
+      [["2027", "New Theme", ["Visible Artist"]]]);
+  }
+  assert.deepEqual((await search("theme=Visible")).prompts, []);
+  delete page.properties.Year;
+  delete page.properties.Theme;
   delete page.properties.Tags;
   page.properties["แท็ก"].multi_select.push({ name: "Fashion" }, { name: "2025" });
   const combined = await search("year=2026&category=Visible&tag=2025");
