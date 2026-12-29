@@ -47,7 +47,7 @@ test("public routes recheck visibility, data source and cached images", async t 
   const hooks = registerHooks({ resolve(specifier, context, next) {
     if (specifier === "server-only") return { shortCircuit: true, url: "data:text/javascript,export{}" };
     if (specifier === "next/server") return next("next/server.js", context);
-    return next((specifier.endsWith("/lib/notion") || specifier === "./publishing") ? specifier + ".ts" : specifier, context);
+    return next((specifier.endsWith("/lib/notion") || specifier === "./publishing" || specifier === "./taxonomy") ? specifier + ".ts" : specifier, context);
   } });
   t.after(() => hooks.deregister());
   const previous = process.env.NOTION_DATA_SOURCE_ID;
@@ -74,12 +74,17 @@ test("public routes recheck visibility, data source and cached images", async t 
   hidden.properties.Status.select = { name: "Hidden" };
   hidden.properties["แท็ก"].multi_select[1].name = "Secret";
   let reads = 0;
+  let failure;
   const batch = (results, next_cursor = null) => Response.json({ results, next_cursor, has_more: !!next_cursor });
   t.mock.method(globalThis, "fetch", async (url, init) => {
     assert.equal(init.cache, "no-store");
     const path = new URL(url).pathname;
+    if (path.includes("/data_sources/") && !path.endsWith("/query"))
+      return Response.json({properties:page.properties});
     if (path.includes("/pages/")) return Response.json(page);
     if (path.endsWith("/query")) {
+      if (failure === "timeout") throw new DOMException("Timed out", "TimeoutError");
+      if (failure) return Response.json({object:"error",code:failure===429?"rate_limited":"service_unavailable",message:"test"},{status:failure});
       const args = JSON.parse(init.body);
       return args.start_cursor ? batch([page]) : batch([hidden], "next");
     }
@@ -119,4 +124,14 @@ test("public routes recheck visibility, data source and cached images", async t 
   page.parent.data_source_id = id;
   assert.equal(await getPromptById(id), null);
   assert.equal(reads, initialReads);
+  page.parent.data_source_id = source;
+  page.properties.Tags = {type:"multi_select",multi_select:[{name:"Visible Artist"}]};
+  const search = async params => (await gallery(new Request(request.url + "?" + params))).json();
+  assert.equal((await search("theme=Visible&year=2026&tag=Visible+Artist")).prompts.length,1);
+  for (const params of ["category=Visible+Artist","tag=Visible","q=Visi","year=2025"])
+    assert.deepEqual((await search(params)).prompts,[]);
+  t.mock.method(console, "error", () => {});
+  for (failure of [429,503,"timeout"])
+    assert.equal((await gallery(request)).status,502);
+
 });
