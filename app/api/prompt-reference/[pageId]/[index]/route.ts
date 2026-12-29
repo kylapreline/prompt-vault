@@ -1,9 +1,5 @@
-import { Client } from "@notionhq/client";
+import { getPublicPage } from "../../../../lib/notion";
 import { NextResponse } from "next/server";
-
-const notion = new Client({
-  auth: process.env.NOTION_TOKEN,
-});
 
 type RouteContext = {
   params: Promise<{
@@ -31,16 +27,9 @@ export async function GET(
       );
     }
 
-    const page =
-      await notion.pages.retrieve({
-        page_id: pageId,
-      });
-
-    const properties =
-      (page as any).properties;
-
-    const filesProperty =
-      properties["Files & media"];
+    const access = await getPublicPage(pageId);
+    if (!access) return new Response(null, { status: 404, headers: { "Cache-Control": "private, no-store" } });
+    const filesProperty = access.page.properties["Files & media"];
 
     if (
       !filesProperty ||
@@ -87,7 +76,7 @@ export async function GET(
       );
     }
 
-    return NextResponse.redirect(imageUrl);
+    return NextResponse.redirect(imageUrl, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     console.error(
       "Reference image proxy error:",
@@ -95,12 +84,7 @@ export async function GET(
     );
 
     return NextResponse.json(
-      {
-        error:
-          error instanceof Error
-            ? error.message
-            : "Unknown error",
-      },
+      { error: "Failed to load reference" },
       { status: 500 }
     );
   }

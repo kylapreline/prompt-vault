@@ -2,6 +2,8 @@ import { notFound } from "next/navigation";
 import { getPromptById } from "../../lib/notion";
 import CopyPromptButton from "../../components/CopyPromptButton";
 
+export const dynamic = "force-dynamic";
+
 type PageProps = {
   params: Promise<{
     id: string;

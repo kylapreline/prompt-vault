@@ -1,8 +1,12 @@
 import "server-only";
 
-import { Client, type QueryDataSourceParameters } from "@notionhq/client";
+import { publicContent, validPageId } from "./publishing";
+import { Client, isFullPage, type PageObjectResponse, type QueryDataSourceParameters } from "@notionhq/client";
 
+// A cached Notion response must never authorize a later request.
+const freshFetch: typeof fetch = (url, init) => fetch(url, { ...init, cache: "no-store" });
 const notion = new Client({
+  fetch: freshFetch,
   auth: process.env.NOTION_TOKEN,
 });
 
@@ -468,6 +472,7 @@ async function findFirstImageUncached(
       /*
        * Image โดยตรง
        */
+      if (block.archived || block.in_trash) continue;
       const imageUrl =
         getBlockImageUrl(block);
 
@@ -548,6 +553,7 @@ export async function getPromptContent(
       const block of
       response.results as any[]
     ) {
+      if (block.archived || block.in_trash || block.type === "child_page" || block.type === "child_database") continue;
       allBlocks.push({
         id: block.id,
         type: block.type,
@@ -674,7 +680,10 @@ function mapPageToPrompt(
         properties[
           "Files & media"
         ]
-      ),
+      ).map((file, index) => ({
+        ...file,
+        url: file.url ? `/api/prompt-reference/${page.id}/${index}` : null,
+      })),
 
     mainImageUrl,
 
@@ -699,8 +708,43 @@ function mapPageToPrompt(
 ----------------------------- */
 
 const GALLERY_PAGE_SIZE = 16;
-const GALLERY_CACHE_TTL = 60 * 1000;
-const THEME_CACHE_TTL = 10 * 60 * 1000;
+type DataSourceFilter = NonNullable<QueryDataSourceParameters["filter"]>;
+
+// Candidate filter only. Explicit statuses must survive a stale false formula.
+const candidates = {
+  or: [
+    { property: "Is Published?", formula: { checkbox: { equals: true } } },
+    { property: "Status", select: { equals: "Scheduled" } },
+    { property: "Status", select: { equals: "Published" } },
+  ],
+} satisfies DataSourceFilter;
+
+function sameId(left: string, right: string) {
+  return left.replaceAll("-", "").toLowerCase() === right.replaceAll("-", "").toLowerCase();
+}
+
+async function authorize(page: PageObjectResponse) {
+  const p = page.properties;
+  const status = p.Status;
+  if (page.parent.type !== "data_source_id" || !sameId(page.parent.data_source_id, dataSourceId)
+      || status?.type !== "select" || (status.select !== null && !status.select?.name)) return null;
+  return publicContent({
+    id: page.id,
+    title: getTitle(p["ชื่อ"]),
+    status: status.select?.name ?? null,
+    publishedDate: getDate(p["Published Date"]),
+    isPublished: getFormulaBoolean(p["Is Published?"]),
+    archived: page.archived || page.in_trash || ("is_archived" in page && page.is_archived === true),
+  }, Date.now(), () => getPromptContent(page.id));
+}
+
+export async function getPublicPage(id: string) {
+  if (!validPageId(id)) return null;
+  const page = await notionRequest(() => notion.pages.retrieve({ page_id: id }));
+  if (!isFullPage(page) || !sameId(id, page.id)) return null;
+  const content = await authorize(page);
+  return content === null ? null : { page, content };
+}
 
 const GALLERY_REQUEST_TIMEOUT_MS = 8_000;
 const MAX_SEARCH_BATCHES = 20;
@@ -733,65 +777,15 @@ function decodeSearchCursor(cursor: string | null | undefined): {
   }
 }
 
-type GalleryCacheEntry = {
-  page: PromptPage;
-  expiresAt: number;
-};
-
-const galleryCache = new Map<string, GalleryCacheEntry>();
-const galleryRequests = new Map<string, Promise<PromptPage>>();
-
-let themeCache: {
-  themes: string[];
-  expiresAt: number;
-} | null = null;
-let themeRequest: Promise<string[]> | null = null;
-
-/**
- * โหลดรายชื่อ theme ของ prompt ที่เผยแพร่แล้วโดยไม่โหลด block content
- * และ cache ไว้นานกว่า gallery pages เพื่อลด Notion API calls.
- */
 export async function getPromptThemes(): Promise<string[]> {
-  if (themeCache && themeCache.expiresAt > Date.now()) {
-    return themeCache.themes;
-  }
-
-  if (themeRequest) {
-    return themeRequest;
-  }
-
-  themeRequest = queryPromptThemes();
-
-  try {
-    const themes = await themeRequest;
-
-    themeCache = {
-      themes,
-      expiresAt: Date.now() + THEME_CACHE_TTL,
-    };
-
-    return themes;
-  } finally {
-    themeRequest = null;
-  }
-}
-
-async function queryPromptThemes(): Promise<string[]> {
-  const themeLatestPublished = new Map<string, string>();
+  const themes = new Set<string>();
   let startCursor: string | undefined;
 
   do {
     const response = await notionRequest(() =>
       notion.dataSources.query({
         data_source_id: dataSourceId,
-        filter: {
-          property: "Is Published?",
-          formula: {
-            checkbox: {
-              equals: true,
-            },
-          },
-        },
+        filter: candidates,
         sorts: [
           {
             property: "Published Date",
@@ -807,52 +801,24 @@ async function queryPromptThemes(): Promise<string[]> {
       })
     );
 
-    response.results.forEach((page) => {
-      if (!("properties" in page)) return;
-
+    // Sorted newest first. Only the first eligible row determines each theme.
+    for (const page of response.results) {
+      if (!isFullPage(page)) continue;
       const category = getPromptCategory(page.properties);
-
-      if (!category) return;
-
-      const publishedDate = getDate(
-        page.properties["Published Date"]
-      );
-
-      if (!publishedDate) return;
-
-      const currentLatest =
-        themeLatestPublished.get(category);
-
-      if (
-        !currentLatest ||
-        publishedDate > currentLatest
-      ) {
-        themeLatestPublished.set(
-          category,
-          publishedDate
-        );
+      if (!category || themes.has(category)) continue;
+      if (await authorize(page) !== null) {
+        themes.add(category);
       }
-    });
+    }
 
     startCursor = response.has_more
       ? response.next_cursor ?? undefined
       : undefined;
   } while (startCursor);
 
-  return Array.from(themeLatestPublished.entries())
-    .sort(([, dateA], [, dateB]) =>
-      dateB.localeCompare(dateA)
-    )
-    .map(([theme]) => theme);
+  return Array.from(themes);
 }
 
-/**
- * ดึงข้อมูลสำหรับ Gallery เพียงหนึ่งหน้า
- *
- * Is Published? เป็น formula ใน Notion ซึ่งเป็น source of truth
- * สำหรับ status, Publish Date/Time และ timezone Asia/Bangkok
- * จึงไม่คำนวณเวลาเผยแพร่ซ้ำใน React
- */
 export async function getPromptVaultPage({
   category,
   cursor,
@@ -864,47 +830,14 @@ export async function getPromptVaultPage({
     Math.max(1, Math.floor(pageSize))
   );
   const normalizedQuery = query?.trim().toLowerCase() || "";
-  const cacheKey = JSON.stringify([
-    category ?? "All",
-    normalizedQuery,
-    cursor ?? "",
-    safePageSize,
-  ]);
-  const cached = galleryCache.get(cacheKey);
-
-  if (cached && cached.expiresAt > Date.now()) {
-    return cached.page;
-  }
-
-  const existingRequest = galleryRequests.get(cacheKey);
-
-  if (existingRequest) {
-    return existingRequest;
-  }
-
   const deadline = Date.now() + GALLERY_REQUEST_TIMEOUT_MS;
   let timeout: ReturnType<typeof setTimeout> | undefined;
-  const request = Promise.race([
+  return Promise.race([
     queryPromptVaultPage(category, cursor, normalizedQuery, safePageSize, deadline),
     new Promise<never>((_, reject) => {
       timeout = setTimeout(() => reject(new PromptSearchTimeoutError()), GALLERY_REQUEST_TIMEOUT_MS);
     }),
   ]).finally(() => clearTimeout(timeout));
-
-  galleryRequests.set(cacheKey, request);
-
-  try {
-    const page = await request;
-
-    galleryCache.set(cacheKey, {
-      page,
-      expiresAt: Date.now() + GALLERY_CACHE_TTL,
-    });
-
-    return page;
-  } finally {
-    galleryRequests.delete(cacheKey);
-  }
 }
 
 /** Short queries (1–3 characters) must start at a word boundary. */
@@ -943,19 +876,6 @@ async function queryPromptVaultPage(
   pageSize: number,
   deadline: number
 ): Promise<PromptPage> {
-  type DataSourceFilter = NonNullable<
-    QueryDataSourceParameters["filter"]
-  >;
-
-  const publishedFilter = {
-    property: "Is Published?",
-    formula: {
-      checkbox: {
-        equals: true,
-      },
-    },
-  } as const;
-
   const categoryFilter = category
     ? {
         property: "แท็ก",
@@ -967,12 +887,10 @@ async function queryPromptVaultPage(
 
   // Search only on the server: Notion text filters can omit case variants.
   const filter: DataSourceFilter = categoryFilter
-    ? { and: [publishedFilter, categoryFilter] }
-    : publishedFilter;
+    ? { and: [candidates, categoryFilter] }
+    : candidates;
   const prompts: Prompt[] = [];
-  let { startCursor, offset } = query
-    ? decodeSearchCursor(cursor)
-    : { startCursor: cursor || undefined, offset: 0 };
+  let { startCursor, offset } = decodeSearchCursor(cursor);
   let batches = 0;
   const assertWithinBudget = () => {
     if (Date.now() >= deadline) throw new PromptSearchTimeoutError();
@@ -986,6 +904,7 @@ async function queryPromptVaultPage(
       // another Notion call after the caller has already timed out.
       assertWithinBudget();
       const galleryNotion = new Client({
+        fetch: freshFetch,
         auth: process.env.NOTION_TOKEN,
         timeoutMs: Math.max(1, deadline - Date.now()),
         retry: false,
@@ -1002,18 +921,22 @@ async function queryPromptVaultPage(
 
     for (let index = offset; index < response.results.length; index++) {
       const page = response.results[index];
-      if (!("properties" in page)) continue;
+      if (!isFullPage(page)) continue;
+      assertWithinBudget();
       const prompt = mapPageToPrompt(page);
       if (query && !matchesPromptQuery(prompt, query)) continue;
 
-      if (prompts.length === pageSize) {
+      // Block validation for migrated rows can take several Notion requests.
+      // Return a resumable partial page before exhausting the gallery budget.
+      if (prompts.length === pageSize || (prompts.length > 0 && Date.now() + 2000 >= deadline)) {
         // Resume at this unreturned match within the same Notion batch.
         const nextCursor = "search:" + Buffer.from(
           JSON.stringify({ startCursor, offset: index })
         ).toString("base64url");
         return { prompts, nextCursor, hasMore: true };
       }
-      prompts.push(prompt);
+      if (await authorize(page) === null) continue;
+      prompts.push({ ...prompt, isPublished: true });
     }
 
     startCursor = response.has_more
@@ -1021,7 +944,7 @@ async function queryPromptVaultPage(
       : undefined;
     offset = 0;
 
-    if (!query) {
+    if (!query && prompts.length > 0) {
       return {
         prompts,
         nextCursor: startCursor ?? null,
@@ -1036,8 +959,7 @@ async function queryPromptVaultPage(
 export async function getPromptVault(): Promise<
   Prompt[]
 > {
-  const allResults: any[] =
-    [];
+  const prompts: Prompt[] = [];
 
   let startCursor:
     | string
@@ -1050,15 +972,7 @@ export async function getPromptVault(): Promise<
           data_source_id:
             dataSourceId,
 
-          filter: {
-            property:
-              "Is Published?",
-            formula: {
-              checkbox: {
-                equals: true,
-              },
-            },
-          },
+          filter: candidates,
 
           sorts: [
             {
@@ -1080,9 +994,11 @@ export async function getPromptVault(): Promise<
         })
       );
 
-    allResults.push(
-      ...response.results
-    );
+    for (const page of response.results) {
+      if (isFullPage(page) && await authorize(page) !== null) {
+        prompts.push({ ...mapPageToPrompt(page), isPublished: true });
+      }
+    }
 
     startCursor =
       response.has_more
@@ -1091,18 +1007,7 @@ export async function getPromptVault(): Promise<
         : undefined;
   } while (startCursor);
 
-  /*
-   * Gallery ไม่เรียก
-   * getPromptContent()
-   *
-   * ดังนั้น query หนึ่งครั้ง
-   * ไม่ตามด้วย request
-   * ของทุก Block
-   */
-  return allResults.map(
-    (page): Prompt =>
-      mapPageToPrompt(page)
-  );
+  return prompts;
 }
 
 /* -----------------------------
@@ -1113,30 +1018,12 @@ export async function getPromptById(
   pageId: string
 ): Promise<Prompt | null> {
   try {
-    /*
-     * ดึงข้อมูล Page ก่อน
-     */
-    const page =
-      await notionRequest(() =>
-        notion.pages.retrieve({
-          page_id: pageId,
-        })
-      );
-
-    /*
-     * ดึง Content เฉพาะหน้า Detail
-     *
-     * Gallery จะไม่เรียกส่วนนี้
-     */
-    const content =
-      await getPromptContent(
-        pageId
-      );
-
-    return mapPageToPrompt(
-      page,
-      content
-    );
+    const result = await getPublicPage(pageId);
+    if (!result) return null;
+    const content = result.content === "legacy"
+      ? await getPromptContent(result.page.id)
+      : result.content;
+    return { ...mapPageToPrompt(result.page, content), isPublished: true };
   } catch (error) {
     console.error(
       "Failed to get prompt:",

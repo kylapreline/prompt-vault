@@ -1,0 +1,122 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { publicContent } from "../app/lib/publishing.ts";
+
+const id = "12345678-1234-4234-8234-123456789abc";
+const source = "12345678-1234-4234-8234-123456789aaa";
+const now = Date.parse("2026-12-28T17:00Z");
+const metadata = {
+  id, title: "Morning", status: null, isPublished: true,
+  publishedDate: "2026-12-29", archived: false,
+};
+const blocks = [
+  { type: "code", content: "prompt" },
+  { type: "image", content: "", imageUrl: "https://example.org/image" },
+];
+const noRead = () => assert.fail("Unexpected block read");
+
+test("legacy formula compatibility preserves even exceptional content", async () => {
+  assert.equal(await publicContent(metadata, now, noRead), "legacy");
+  for (const changes of [{ isPublished: false }, { archived: true }, { publishedDate: null },
+    { publishedDate: "2026-02-30" }, { publishedDate: "2026-12-30" }]) {
+    assert.equal(await publicContent({ ...metadata, ...changes }, now, noRead), null);
+  }
+});
+
+test("blocked and malformed select values never fall back to legacy", async () => {
+  for (const status of ["Draft", "Hidden", "Archived", "Other", "", " ", " Published", undefined]) {
+    assert.equal(await publicContent({ ...metadata, status }, now, noRead), null);
+  }
+});
+
+test("explicit statuses require complete content and use Bangkok time regardless of formula lag", async () => {
+  for (const status of ["Scheduled", "Published"]) {
+    const record = { ...metadata, status, isPublished: false };
+    assert.equal(await publicContent({ ...record, isPublished: true }, now - 1, noRead), null);
+    for (const time of [now, now + 1]) {
+      assert.equal(await publicContent(record, time, async () => blocks), blocks);
+      assert.equal(await publicContent(record, time, async () => blocks.slice(1)), null);
+      assert.equal(await publicContent(record, time, async () => blocks.slice(0, 1)), null);
+    }
+  }
+});
+
+test("public routes recheck visibility, data source and cached images", async t => {
+  // Resolve Next's server-only marker and extensionless imports outside its bundler.
+  const hooks = registerHooks({ resolve(specifier, context, next) {
+    if (specifier === "server-only") return { shortCircuit: true, url: "data:text/javascript,export{}" };
+    if (specifier === "next/server") return next("next/server.js", context);
+    return next((specifier.endsWith("/lib/notion") || specifier === "./publishing") ? specifier + ".ts" : specifier, context);
+  } });
+  t.after(() => hooks.deregister());
+  const previous = process.env.NOTION_DATA_SOURCE_ID;
+  process.env.NOTION_DATA_SOURCE_ID = source;
+  t.after(() => {
+    if (previous === undefined) delete process.env.NOTION_DATA_SOURCE_ID;
+    else process.env.NOTION_DATA_SOURCE_ID = previous;
+  });
+  t.mock.method(Date, "now", () => now);
+  const page = {
+    object: "page", url: "https://example.org/page", id,
+    parent: { type: "data_source_id", data_source_id: source },
+    properties: {
+      "ชื่อ": { type: "title", title: [{ plain_text: "Morning" }] },
+      Status: { type: "select", select: null },
+      "Published Date": { type: "date", date: { start: "2026-12-29" } },
+      "Is Published?": { type: "formula", formula: { type: "boolean", boolean: true } },
+      "แท็ก": { type: "multi_select", multi_select: [{ name: "2026" }, { name: "Visible" }] },
+      "Files & media": { type: "files", files: [{ type: "file", file: { url: "https://example.org/private" } }] },
+    },
+  };
+  const hidden = structuredClone(page);
+  hidden.id = id.replace(/c$/, "d");
+  hidden.properties.Status.select = { name: "Hidden" };
+  hidden.properties["แท็ก"].multi_select[1].name = "Secret";
+  let reads = 0;
+  const batch = (results, next_cursor = null) => Response.json({ results, next_cursor, has_more: !!next_cursor });
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(init.cache, "no-store");
+    const path = new URL(url).pathname;
+    if (path.includes("/pages/")) return Response.json(page);
+    if (path.endsWith("/query")) {
+      const args = JSON.parse(init.body);
+      return args.start_cursor ? batch([page]) : batch([hidden], "next");
+    }
+    reads++;
+    if (path.endsWith("/children")) {
+      return batch([{ type: "image", image: { type: "file", file: { url: "https://example.org/image" } } }]);
+    }
+    assert.equal(path, "/image");
+    return new Response("image");
+  });
+  const { getPromptById, getPromptThemes, getPromptVaultPage } = await import("../app/lib/notion.ts");
+  const { GET: image } = await import("../app/api/prompt-image/[pageId]/route.ts");
+  const { GET: reference } = await import("../app/api/prompt-reference/[pageId]/[index]/route.ts");
+  const { GET: gallery } = await import("../app/api/prompts/route.ts");
+  const context = { params: Promise.resolve({ pageId: id, index: "0" }) };
+  const request = new Request("https://example.org/api/prompts");
+  assert.deepEqual(await getPromptThemes(), ["Visible"]);
+  const response = await gallery(request);
+  assert.match(response.headers.get("cache-control"), /no-store/);
+  const listing = await response.json();
+  assert.deepEqual(listing.prompts.map(p => p.id), [id]);
+  assert.doesNotMatch(JSON.stringify(listing), /private|Secret/);
+  assert.equal((await getPromptVaultPage({ query: "Morning" })).prompts.length, 1);
+  for (const handler of [image, reference]) {
+    const allowed = await handler(request, context);
+    assert.match(allowed.headers.get("cache-control"), /no-store/);
+    assert.equal(allowed.status, handler === image ? 200 : 307);
+  }
+  const initialReads = reads;
+  page.properties.Status.select = { name: "Hidden" };
+  assert.equal(await getPromptById(id), null);
+  assert.equal((await image(request, context)).status, 404);
+  assert.equal((await reference(request, context)).status, 404);
+  assert.deepEqual(await getPromptThemes(), []);
+  assert.deepEqual((await getPromptVaultPage()).prompts, []);
+  page.properties.Status.select = null;
+  page.parent.data_source_id = id;
+  assert.equal(await getPromptById(id), null);
+  assert.equal(reads, initialReads);
+});

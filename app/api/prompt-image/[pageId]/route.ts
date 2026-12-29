@@ -1,4 +1,4 @@
-import { findFirstImage } from "../../../lib/notion";
+import { findFirstImage, getPublicPage } from "../../../lib/notion";
 
 type RouteContext = {
   params: Promise<{
@@ -14,14 +14,9 @@ export async function GET(
     const { pageId } =
       await context.params;
 
-    if (!pageId) {
-      return new Response(
-        "Missing page ID",
-        {
-          status: 400,
-        }
-      );
-    }
+    // Recheck visibility before consulting the signed URL cache.
+    const access = await getPublicPage(pageId);
+    if (!access) return new Response(null, { status: 404, headers: { "Cache-Control": "private, no-store" } });
 
     /*
      * ขอ signed URL จาก Notion
@@ -31,9 +26,9 @@ export async function GET(
      * request deduplication อยู่แล้ว
      */
     const imageUrl =
-      await findFirstImage(
-        pageId
-      );
+      access.content === "legacy"
+        ? await findFirstImage(access.page.id)
+        : access.content.find(block => block.imageUrl)?.imageUrl;
 
     if (!imageUrl) {
       return new Response(
@@ -93,17 +88,7 @@ export async function GET(
           "Content-Type":
             contentType,
 
-          /*
-           * Cache รูปผ่านเว็บของเรา
-           *
-           * 3300 วินาที = 55 นาที
-           *
-           * stale-while-revalidate:
-           * อนุญาตให้ใช้ response เก่า
-           * ระหว่างกำลังสร้าง response ใหม่
-           */
-          "Cache-Control":
-            "public, s-maxage=3300, stale-while-revalidate=300",
+          "Cache-Control": "private, no-store",
         },
       }
     );
