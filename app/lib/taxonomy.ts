@@ -22,17 +22,14 @@ export function taxonomy(properties: Record<string, Property | undefined>) {
   // Never shift later values into the year/theme slots after a malformed item.
   const raw = legacy?.type === "multi_select" && Array.isArray(legacy.multi_select)
     ? legacy.multi_select : [];
-  const first = label(raw[0]?.name);
-  const second = label(raw[1]?.name);
-  const isYear = (value: string | null) => /^\d{4}$/.test(value ?? "");
-  const ordered = isYear(first);
-  const year = select(properties.Year) ??
-    (ordered && !raw.slice(1).some(item => isYear(label(item?.name))) ? first : null);
-  const theme = select(properties.Theme) ?? (ordered && !isYear(second) ? second : null);
-  const tags = multiSelect(properties.Tags);
-  const fallback = ordered ? raw.slice(2).map(item => label(item?.name))
-    .filter((s): s is string => !!s && !isYear(s)) : [];
-  return { year, theme, category: theme, tags: [...new Set(tags.length ? tags : fallback)] };
+  const year = select(properties.Year) ?? label(raw[0]?.name);
+  const theme = select(properties.Theme) ?? label(raw[1]?.name);
+  const explicitTags = multiSelect(properties.Tags);
+  // Keep the existing Tags behavior. Legacy positions 3+ retain order and multiplicity.
+  const tags = explicitTags.length
+    ? [...new Set(explicitTags)]
+    : raw.slice(2).flatMap(item => label(item?.name) ?? []);
+  return { year, theme, category: theme, tags };
 }
 
 export type Filters = { year?: string | null; theme?: string | null; tag?: string | null };

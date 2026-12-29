@@ -856,14 +856,22 @@ async function queryPromptVaultPage(
       auth: process.env.NOTION_TOKEN, fetch: freshFetch, timeoutMs: 4000, retry: false,
     }).dataSources.retrieve({ data_source_id: dataSourceId }));
     if ("properties" in schema) {
+      // Notion rejects an unknown option even inside an OR. Check both
+      // schemas separately during migration, before sending the query.
       const or = [];
-      if (schema.properties["แท็ก"]?.type === "multi_select")
+      const legacy = schema.properties["แท็ก"];
+      const target = schema.properties[property];
+      if (legacy?.type === "multi_select" &&
+          legacy.multi_select.options.some(option => option.name === facet))
         or.push({ property: "แท็ก", multi_select: { contains: facet } });
-      if (property === "Tags" && schema.properties.Tags?.type === "multi_select")
+      if (property === "Tags" && target?.type === "multi_select" &&
+          target.multi_select.options.some(option => option.name === facet))
         or.push({ property, multi_select: { contains: facet } });
-      if (property !== "Tags" && schema.properties[property]?.type === "select")
+      if (property !== "Tags" && target?.type === "select" &&
+          target.select.options.some(option => option.name === facet))
         or.push({ property, select: { equals: facet } });
-      if (or.length) filter = { and: [candidates, { or }] };
+      if (!or.length) return { prompts: [], nextCursor: null, hasMore: false };
+      filter = { and: [candidates, { or }] };
     }
   }
   const prompts: Prompt[] = [];

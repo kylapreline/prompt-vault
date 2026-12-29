@@ -36,6 +36,6 @@ do {
 } while (true);
 const audit = {date:new Date(),version:Client.defaultNotionVersion,database:database.id,
   source:source.id,batches:cursors.size+1,schema,rows};
-mkdirSync("private-phase5",{recursive:true,mode:0o700});
-writeFileSync("private-phase5/audit.json",JSON.stringify(audit,null,2),{mode:0o600});
+mkdirSync("private-phase5/phase5e",{recursive:true,mode:0o700});
+writeFileSync("private-phase5/phase5e/audit.json",JSON.stringify(audit,null,2),{mode:0o600});
 console.log(database.id,source.id,Object.keys(schema));

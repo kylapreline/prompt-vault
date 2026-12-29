@@ -75,14 +75,19 @@ test("public routes recheck visibility, data source and cached images", async t 
   hidden.properties["แท็ก"].multi_select[1].name = "Secret";
   let reads = 0;
   let failure;
+  let queries = 0;
   const batch = (results, next_cursor = null) => Response.json({ results, next_cursor, has_more: !!next_cursor });
   t.mock.method(globalThis, "fetch", async (url, init) => {
     assert.equal(init.cache, "no-store");
     const path = new URL(url).pathname;
     if (path.includes("/data_sources/") && !path.endsWith("/query"))
-      return Response.json({properties:page.properties});
+      return Response.json({ properties: {
+        "แท็ก": { type: "multi_select", multi_select: { options: page.properties["แท็ก"].multi_select } },
+        Tags: { type: "multi_select", multi_select: { options: [{ name: "Visible Artist" }] } },
+      } });
     if (path.includes("/pages/")) return Response.json(page);
     if (path.endsWith("/query")) {
+      queries++;
       if (failure === "timeout") throw new DOMException("Timed out", "TimeoutError");
       if (failure) return Response.json({object:"error",code:failure===429?"rate_limited":"service_unavailable",message:"test"},{status:failure});
       const args = JSON.parse(init.body);
@@ -128,8 +133,23 @@ test("public routes recheck visibility, data source and cached images", async t 
   page.properties.Tags = {type:"multi_select",multi_select:[{name:"Visible Artist"}]};
   const search = async params => (await gallery(new Request(request.url + "?" + params))).json();
   assert.equal((await search("theme=Visible&year=2026&tag=Visible+Artist")).prompts.length,1);
+  const beforeUnknown = queries;
+  assert.deepEqual((await search("theme=Visib")).prompts, []);
+  assert.equal(queries, beforeUnknown);
+  assert.equal((await search("tag=Visible+Artist")).prompts.length, 1);
   for (const params of ["category=Visible+Artist","tag=Visible","q=Visi","year=2025"])
     assert.deepEqual((await search(params)).prompts,[]);
+  delete page.properties.Tags;
+  page.properties["แท็ก"].multi_select.push({ name: "Fashion" }, { name: "2025" });
+  const combined = await search("year=2026&category=Visible&tag=2025");
+  assert.deepEqual(combined.prompts.map(p => p.tags), [["Fashion", "2025"]]);
+  assert.equal((await search("tag=2025")).prompts.length, 1);
+  for (const params of ["year=2025", "tag=2026", "theme=Fashion"])
+    assert.deepEqual((await search(params)).prompts, []);
+  page.properties["แท็ก"].multi_select = [null, { name: "Visible" }, { name: "2025" }];
+  const malformed = await search("");
+  assert.equal(malformed.prompts[0].year, null);
+  assert.deepEqual(malformed.prompts[0].tags, ["2025"]);
   t.mock.method(console, "error", () => {});
   for (failure of [429,503,"timeout"])
     assert.equal((await gallery(request)).status,502);
