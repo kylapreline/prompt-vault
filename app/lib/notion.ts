@@ -1,6 +1,7 @@
 import "server-only";
+import { taxonomy, matchesFilters, type Filters } from "./taxonomy";
 
-import { Client, type QueryDataSourceParameters } from "@notionhq/client";
+import { Client, isFullPage, type QueryDataSourceParameters } from "@notionhq/client";
 
 const notion = new Client({
   auth: process.env.NOTION_TOKEN,
@@ -45,6 +46,7 @@ export type Prompt = {
   isPublished: boolean;
 
   year: string | null;
+  theme: string | null;
   category: string | null;
   tags: string[];
 
@@ -69,7 +71,7 @@ export type PromptPage = {
   hasMore: boolean;
 };
 
-export type PromptPageOptions = {
+export type PromptPageOptions = Filters & {
   category?: string | null;
   cursor?: string | null;
   query?: string | null;
@@ -108,17 +110,6 @@ function getMultiSelect(property: any): string[] {
   return property.multi_select.map(
     (item: any) => item.name
   );
-}
-
-/**
- * Temporary Notion schema convention:
- * `แท็ก` item 1 = year, item 2 = theme/category, remaining items = tags.
- * Keep this logic in one place until category has its own Notion property.
- */
-function getPromptCategory(properties: any): string | null {
-  const allTags = getMultiSelect(properties["แท็ก"]);
-
-  return allTags[1] ?? null;
 }
 
 function getFiles(property: any): ReferenceImage[] {
@@ -603,11 +594,6 @@ function mapPageToPrompt(
   const properties =
     page.properties;
 
-  const allTags =
-    getMultiSelect(
-      properties["แท็ก"]
-    );
-
   /*
    * ภาพหลักใช้ Image Proxy
    *
@@ -653,14 +639,7 @@ function mapPageToPrompt(
         ]
       ),
 
-    year:
-      allTags[0] ?? null,
-
-    category:
-      getPromptCategory(properties),
-
-    tags:
-      allTags.slice(2),
+    ...taxonomy(properties, page.id),
 
     generatedBy:
       getMultiSelect(
@@ -808,9 +787,9 @@ async function queryPromptThemes(): Promise<string[]> {
     );
 
     response.results.forEach((page) => {
-      if (!("properties" in page)) return;
+      if (!isFullPage(page)) return;
 
-      const category = getPromptCategory(page.properties);
+      const category = taxonomy(page.properties).theme;
 
       if (!category) return;
 
@@ -854,7 +833,7 @@ async function queryPromptThemes(): Promise<string[]> {
  * จึงไม่คำนวณเวลาเผยแพร่ซ้ำใน React
  */
 export async function getPromptVaultPage({
-  category,
+  category, theme, year, tag,
   cursor,
   query,
   pageSize = GALLERY_PAGE_SIZE,
@@ -865,7 +844,7 @@ export async function getPromptVaultPage({
   );
   const normalizedQuery = query?.trim().toLowerCase() || "";
   const cacheKey = JSON.stringify([
-    category ?? "All",
+    theme ?? category, year, tag,
     normalizedQuery,
     cursor ?? "",
     safePageSize,
@@ -885,7 +864,7 @@ export async function getPromptVaultPage({
   const deadline = Date.now() + GALLERY_REQUEST_TIMEOUT_MS;
   let timeout: ReturnType<typeof setTimeout> | undefined;
   const request = Promise.race([
-    queryPromptVaultPage(category, cursor, normalizedQuery, safePageSize, deadline),
+    queryPromptVaultPage({ theme: theme ?? category, year, tag }, cursor, normalizedQuery, safePageSize, deadline),
     new Promise<never>((_, reject) => {
       timeout = setTimeout(() => reject(new PromptSearchTimeoutError()), GALLERY_REQUEST_TIMEOUT_MS);
     }),
@@ -909,6 +888,7 @@ export async function getPromptVaultPage({
 
 /** Short queries (1–3 characters) must start at a word boundary. */
 function matchesPromptQuery(prompt: Prompt, query: string): boolean {
+  if (prompt.year?.toLowerCase() === query) return true;
   const searchableText = [
     prompt.title,
     prompt.introTh,
@@ -937,7 +917,7 @@ function matchesPromptQuery(prompt: Prompt, query: string): boolean {
 }
 
 async function queryPromptVaultPage(
-  category: string | null | undefined,
+  filters: Filters,
   cursor: string | null | undefined,
   query: string | null | undefined,
   pageSize: number,
@@ -956,21 +936,37 @@ async function queryPromptVaultPage(
     },
   } as const;
 
-  const categoryFilter = category
-    ? {
-        property: "แท็ก",
-        multi_select: {
-          contains: category,
-        },
-      } as const
-    : null;
-
-  // Search only on the server: Notion text filters can omit case variants.
-  const filter: DataSourceFilter = categoryFilter
-    ? { and: [publishedFilter, categoryFilter] }
-    : publishedFilter;
+  const facet = filters.theme || filters.year || filters.tag;
+  const scanning = Boolean(query || facet);
+  // Narrow large scans with one necessary condition. Legacy membership alone
+  // cannot identify a role, so matchesFilters still checks every field below.
+  let filter: DataSourceFilter = publishedFilter;
+  if (facet) {
+    const property = filters.theme ? "Theme" : filters.year ? "Year" : "Tags";
+    const schema = await notionRequest(() => new Client({
+      auth: process.env.NOTION_TOKEN, timeoutMs: 4000, retry: false,
+    }).dataSources.retrieve({ data_source_id: dataSourceId }));
+    if ("properties" in schema) {
+      // Notion rejects an unknown option even inside an OR. Check both
+      // schemas separately during migration, before sending the query.
+      const or = [];
+      const legacy = schema.properties["แท็ก"];
+      const target = schema.properties[property];
+      if (legacy?.type === "multi_select" &&
+          legacy.multi_select.options.some(option => option.name === facet))
+        or.push({ property: "แท็ก", multi_select: { contains: facet } });
+      if (property === "Tags" && target?.type === "multi_select" &&
+          target.multi_select.options.some(option => option.name === facet))
+        or.push({ property, multi_select: { contains: facet } });
+      if (property !== "Tags" && target?.type === "select" &&
+          target.select.options.some(option => option.name === facet))
+        or.push({ property, select: { equals: facet } });
+      if (!or.length) return { prompts: [], nextCursor: null, hasMore: false };
+      filter = { and: [publishedFilter, { or }] };
+    }
+  }
   const prompts: Prompt[] = [];
-  let { startCursor, offset } = query
+  let { startCursor, offset } = scanning
     ? decodeSearchCursor(cursor)
     : { startCursor: cursor || undefined, offset: 0 };
   let batches = 0;
@@ -994,7 +990,7 @@ async function queryPromptVaultPage(
         data_source_id: dataSourceId,
         filter,
         sorts: [{ property: "Published Date", direction: "descending" }],
-        page_size: query ? 100 : pageSize,
+        page_size: scanning ? 100 : pageSize,
         ...(startCursor ? { start_cursor: startCursor } : {}),
       });
     });
@@ -1004,6 +1000,7 @@ async function queryPromptVaultPage(
       const page = response.results[index];
       if (!("properties" in page)) continue;
       const prompt = mapPageToPrompt(page);
+      if (!matchesFilters(prompt, filters)) continue;
       if (query && !matchesPromptQuery(prompt, query)) continue;
 
       if (prompts.length === pageSize) {
@@ -1021,7 +1018,7 @@ async function queryPromptVaultPage(
       : undefined;
     offset = 0;
 
-    if (!query) {
+    if (!scanning) {
       return {
         prompts,
         nextCursor: startCursor ?? null,

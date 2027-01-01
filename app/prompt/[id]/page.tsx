@@ -160,6 +160,7 @@ export default async function PromptDetailPage({
             fontSize: "13px",
             color: "#888",
             lineHeight: 1.6,
+            whiteSpace: "pre-wrap",
           }}
         >
           <strong>Tags:</strong>{" "}
