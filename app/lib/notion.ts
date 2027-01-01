@@ -635,7 +635,7 @@ function mapPageToPrompt(
         ]
       ),
 
-    ...taxonomy(properties),
+    ...taxonomy(properties, page.id),
 
     generatedBy:
       getMultiSelect(

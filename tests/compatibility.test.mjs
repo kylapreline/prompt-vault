@@ -1,3 +1,4 @@
+import { installPilotEvidence, pilotId, pilotProperties } from "./tag-fixture.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
@@ -85,7 +86,7 @@ test("public routes recheck visibility, data source and cached images", async t 
         "แท็ก": { type: "multi_select", multi_select: { options: page.properties["แท็ก"].multi_select } },
         Year: { type: "select", select: { options: [{ name: "2027" }] } },
         Theme: { type: "select", select: { options: [{ name: "New Theme" }] } },
-        Tags: { type: "multi_select", multi_select: { options: [{ name: "Visible Artist" }] } },
+        Tags: { type: "multi_select", multi_select: { options: [{ name: "Visible Artist" }, { name: "Cozy Vibes" }] } },
       } });
     if (path.includes("/pages/")) return Response.json(page);
     if (path.endsWith("/query")) {
@@ -164,6 +165,17 @@ test("public routes recheck visibility, data source and cached images", async t 
   const malformed = await search("");
   assert.equal(malformed.prompts[0].year, null);
   assert.deepEqual(malformed.prompts[0].tags, ["2025"]);
+  // The tag archive is the gallery tag parameter. Exercise both schema branches.
+  installPilotEvidence(t);
+  page.id = pilotId;
+  Object.assign(page.properties, pilotProperties());
+  const post = await getPromptById(pilotId);
+  assert.deepEqual(post.tags, ["Weekend Vibes", "Cozy Vibes", "Rainy Vibes", "Mindful Moments"]);
+  for (const params of ["", "tag=Rainy+Vibes", "tag=Cozy+Vibes", "q=Mindful+Moments",
+    "year=2026&theme=Simple+Days+Happy+Heart&tag=Rainy+Vibes"]) {
+    assert.deepEqual((await search(params)).prompts.map(p => p.tags), [post.tags]);
+  }
+  assert.deepEqual((await search("tag=rainy+vibes")).prompts, []);
   t.mock.method(console, "error", () => {});
   for (failure of [429,503,"timeout"])
     assert.equal((await gallery(request)).status,502);
