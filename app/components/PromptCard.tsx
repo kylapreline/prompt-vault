@@ -43,7 +43,7 @@ export default function PromptCard({
           )}
 
           {prompt.tags.length > 0 && (
-            <p className="mt-2 text-xs leading-6 text-[#a09aaa]">
+            <p className="mt-2 whitespace-pre-wrap text-xs leading-6 text-[#a09aaa]">
               {prompt.tags.join(" · ")}
             </p>
           )}
